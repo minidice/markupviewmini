@@ -17,7 +17,6 @@ using MarkUpViewMini.Core.Navigation;
 using MarkUpViewMini.Core.Persistence;
 using MarkUpViewMini.Core.Search;
 using MarkUpViewMini.Core.Workspace;
-using MarkUpViewMini.Infrastructure.Folders;
 using MarkUpViewMini.Infrastructure.Files;
 using MarkUpViewMini.Infrastructure.Paths;
 using MarkUpViewMini.Infrastructure.Recovery;
@@ -753,7 +752,7 @@ public partial class MainWindow : Window, ISessionWindow
 
     private async void FolderTree_PreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
     {
-        if (FindNearestItem<FolderNode>(e.OriginalSource as DependencyObject) is not { IsDirectory: false } node ||
+        if (FindNearestItem<FolderTreeItemViewModel>(e.OriginalSource as DependencyObject) is not { IsDirectory: false } node ||
             !composition.Sidebar.CanActivateFolderNode(node))
         {
             return;
@@ -766,7 +765,7 @@ public partial class MainWindow : Window, ISessionWindow
     private async void FolderTree_PreviewKeyDown(object sender, KeyEventArgs e)
     {
         if (!WindowInputPolicy.IsItemActivationKey(e.Key) ||
-            FolderTree.SelectedItem is not FolderNode { IsDirectory: false } node)
+            FolderTree.SelectedItem is not FolderTreeItemViewModel { IsDirectory: false } node)
         {
             return;
         }
@@ -974,6 +973,25 @@ public partial class MainWindow : Window, ISessionWindow
         }
     }
 
+    private async void FolderTree_ItemExpanded(object sender, RoutedEventArgs e)
+    {
+        if ((e.OriginalSource as TreeViewItem)?.DataContext is not FolderTreeItemViewModel node)
+        {
+            return;
+        }
+
+        try
+        {
+            await composition.Sidebar.ExpandAsync(node, lifetimeCancellation.Token);
+        }
+        catch (OperationCanceledException) when (lifetimeCancellation.IsCancellationRequested)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
     private async Task RefreshSidebarTreeAsync()
     {
         try
@@ -989,7 +1007,7 @@ public partial class MainWindow : Window, ISessionWindow
         }
     }
 
-    private Task ActivateFolderNodeAsync(FolderNode node, ModifierKeys modifiers)
+    private Task ActivateFolderNodeAsync(FolderTreeItemViewModel node, ModifierKeys modifiers)
     {
         var disposition = WindowInputPolicy.GetLinkDisposition(modifiers);
         return RunUiActionAsync(token => shell.OpenAsync(

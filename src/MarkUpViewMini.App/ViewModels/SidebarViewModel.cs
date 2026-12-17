@@ -21,7 +21,7 @@ public sealed class SidebarViewModel : ObservableObject, IDisposable
     private readonly object searchGate = new();
     private string? rootPath;
     private RootFollowMode rootMode = RootFollowMode.KeepRoot;
-    private FolderNode? tree;
+    private FolderTreeItemViewModel? tree;
     private SearchMode searchMode = SearchMode.FileName;
     private string searchText = string.Empty;
     private bool matchCase;
@@ -77,7 +77,7 @@ public sealed class SidebarViewModel : ObservableObject, IDisposable
         }
     }
 
-    public FolderNode? Tree
+    public FolderTreeItemViewModel? Tree
     {
         get => tree;
         private set
@@ -247,7 +247,7 @@ public sealed class SidebarViewModel : ObservableObject, IDisposable
         FolderNode? refreshedTree = null;
         try
         {
-            refreshedTree = await folderTreeService.BuildAsync(
+            refreshedTree = await folderTreeService.ListAsync(
                 selectedRoot,
                 treeExtensions,
                 cancellationToken);
@@ -263,7 +263,7 @@ public sealed class SidebarViewModel : ObservableObject, IDisposable
 
                 if (refreshedTree is not null)
                 {
-                    Tree = refreshedTree;
+                    Tree = FolderTreeItemViewModel.FromListing(refreshedTree);
                 }
 
                 if (!IsCurrentTreeRefresh(selectedGeneration, selectedRefreshGeneration, selectedRoot))
@@ -272,6 +272,48 @@ public sealed class SidebarViewModel : ObservableObject, IDisposable
                 }
 
                 IsRefreshingTree = false;
+            });
+        }
+    }
+
+    /// <summary>
+    /// Reads the children of a directory in the current tree the first time it is expanded.
+    /// A listing that finishes after the tree was replaced is dropped.
+    /// </summary>
+    public async Task ExpandAsync(FolderTreeItemViewModel node, CancellationToken cancellationToken)
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+        ArgumentNullException.ThrowIfNull(node);
+
+        FolderTreeItemViewModel? owner = null;
+        var started = false;
+        dispatcher(() =>
+        {
+            owner = tree;
+            started = owner is not null && !isRefreshingTree && node.TryBeginLoad();
+        });
+        if (!started)
+        {
+            return;
+        }
+
+        FolderNode? listing = null;
+        try
+        {
+            listing = await folderTreeService.ListAsync(node.FullPath, treeExtensions, cancellationToken);
+        }
+        finally
+        {
+            dispatcher(() =>
+            {
+                if (listing is not null && !Volatile.Read(ref disposed) && ReferenceEquals(tree, owner))
+                {
+                    node.CompleteLoad(listing);
+                }
+                else
+                {
+                    node.CancelLoad();
+                }
             });
         }
     }
@@ -536,8 +578,8 @@ public sealed class SidebarViewModel : ObservableObject, IDisposable
         operation?.Cancel();
     }
 
-    internal bool CanActivateFolderNode(FolderNode node) =>
-        CanActivateTree && ContainsNode(Tree, node);
+    internal bool CanActivateFolderNode(FolderTreeItemViewModel node) =>
+        CanActivateTree && !node.IsPlaceholder && ContainsNode(Tree, node);
 
     internal bool CanActivateSearchMatch(SearchMatch match) =>
         CanActivateSearchResults && SearchGroups.Any(group => group.Matches.Contains(match));
@@ -711,7 +753,7 @@ public sealed class SidebarViewModel : ObservableObject, IDisposable
         return IsCurrentRootTransition(generation);
     }
 
-    private static bool ContainsNode(FolderNode? root, FolderNode expected)
+    private static bool ContainsNode(FolderTreeItemViewModel? root, FolderTreeItemViewModel expected)
     {
         if (root is null)
         {

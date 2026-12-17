@@ -8,7 +8,7 @@ public sealed class FolderTreeService
     public FolderTreeService()
         : this(
             directory => directory.EnumerateFileSystemInfos(),
-            entry => File.GetAttributes(entry.FullName))
+            ReadAttributes)
     {
     }
 
@@ -25,22 +25,26 @@ public sealed class FolderTreeService
         this.getAttributes = getAttributes ?? throw new ArgumentNullException(nameof(getAttributes));
     }
 
-    public Task<FolderNode> BuildAsync(
-        string root,
+    /// <summary>
+    /// Lists one directory level: registered documents and child directories.
+    /// Child directories are not entered; list them on demand when they are expanded.
+    /// </summary>
+    public Task<FolderNode> ListAsync(
+        string directory,
         IReadOnlySet<string> extensions,
         CancellationToken cancellationToken)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(root);
+        ArgumentException.ThrowIfNullOrWhiteSpace(directory);
         ArgumentNullException.ThrowIfNull(extensions);
         cancellationToken.ThrowIfCancellationRequested();
 
-        var rootDirectory = new DirectoryInfo(root);
+        var listedDirectory = new DirectoryInfo(directory);
         return Task.Run(
-            () => BuildRoot(rootDirectory, extensions, cancellationToken),
+            () => ListRoot(listedDirectory, extensions, cancellationToken),
             cancellationToken);
     }
 
-    private FolderNode BuildRoot(
+    private FolderNode ListRoot(
         DirectoryInfo rootDirectory,
         IReadOnlySet<string> extensions,
         CancellationToken cancellationToken)
@@ -66,7 +70,7 @@ public sealed class FolderTreeService
             return CreateDirectoryErrorNode(rootDirectory, exception);
         }
 
-        return BuildDirectory(rootDirectory, extensions, cancellationToken);
+        return ListDirectory(rootDirectory, extensions, cancellationToken);
     }
 
     internal static bool ShouldTraverse(FileAttributes attributes)
@@ -74,7 +78,7 @@ public sealed class FolderTreeService
         return (attributes & FileAttributes.ReparsePoint) == 0;
     }
 
-    private FolderNode BuildDirectory(
+    private FolderNode ListDirectory(
         DirectoryInfo directory,
         IReadOnlySet<string> extensions,
         CancellationToken cancellationToken)
@@ -108,10 +112,13 @@ public sealed class FolderTreeService
                 var attributes = getAttributes(entry);
                 if (IsDirectory(attributes))
                 {
-                    var childDirectory = new DirectoryInfo(entry.FullName);
-                    children.Add(ShouldTraverse(attributes)
-                        ? BuildDirectory(childDirectory, extensions, cancellationToken)
-                        : new FolderNode(entry.Name, entry.FullName, true, [], null));
+                    children.Add(new FolderNode(
+                        entry.Name,
+                        entry.FullName,
+                        true,
+                        [],
+                        null,
+                        CanExpand: ShouldTraverse(attributes)));
                 }
                 else if (extensions.Contains(Path.GetExtension(entry.Name)))
                 {
@@ -137,8 +144,15 @@ public sealed class FolderTreeService
                 .ThenBy(node => node.Name, StringComparer.OrdinalIgnoreCase)
                 .ThenBy(node => node.Name, StringComparer.Ordinal)
                 .ToList(),
-            null);
+            null,
+            CanExpand: true);
     }
+
+    // Entries produced by enumeration already carry their attributes, so reading them
+    // costs no extra file-system call. A directory that was never enumerated (the listed
+    // root) is stat'ed so a missing path surfaces as an error instead of -1 attributes.
+    private static FileAttributes ReadAttributes(FileSystemInfo entry) =>
+        entry.Exists ? entry.Attributes : File.GetAttributes(entry.FullName);
 
     private static bool IsDirectory(FileAttributes attributes)
     {

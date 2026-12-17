@@ -83,9 +83,95 @@ public sealed class SidebarViewModelTests : IDisposable
         Assert.Equal(root, viewModel.RootPath);
         Assert.Equal(RootFollowMode.FollowCurrentDocument, viewModel.RootMode);
         Assert.Equal(1, treeChanges);
-        var tree = Assert.IsType<FolderNode>(viewModel.Tree);
+        var tree = Assert.IsType<FolderTreeItemViewModel>(viewModel.Tree);
         Assert.Equal(["notes", "guide.md"], tree.Children.Select(child => child.Name));
+        Assert.True(Assert.Single(tree.Children[0].Children).IsPlaceholder);
+
+        await viewModel.ExpandAsync(tree.Children[0], CancellationToken.None);
+
         Assert.Equal("deep.markdown", Assert.Single(tree.Children[0].Children).Name);
+    }
+
+    [Fact]
+    public async Task ExpandAsync_reads_a_directory_once_and_only_when_expanded()
+    {
+        // Break caught: reading every descendant at refresh time makes a large root slow, and re-reading on every expand repeats file-system work.
+        var nested = Directory.CreateDirectory(Path.Combine(root, "notes", "deeper"));
+        await File.WriteAllTextAsync(Path.Combine(root, "notes", "a.md"), "a");
+        await File.WriteAllTextAsync(Path.Combine(nested.FullName, "b.md"), "b");
+        var listed = new List<string>();
+        var service = new FolderTreeService(directory =>
+        {
+            lock (listed)
+            {
+                listed.Add(directory.FullName);
+            }
+
+            return directory.EnumerateFileSystemInfos();
+        });
+        using var viewModel = CreateViewModel(service, out var dispatcher);
+        viewModel.RootPath = root;
+
+        await viewModel.RefreshTreeAsync(CancellationToken.None);
+        Assert.Equal([root], listed);
+
+        var notes = Assert.Single(Assert.IsType<FolderTreeItemViewModel>(viewModel.Tree).Children);
+        notes.Children.CollectionChanged += (_, _) => Assert.True(dispatcher.IsDispatching);
+        await viewModel.ExpandAsync(notes, CancellationToken.None);
+        await viewModel.ExpandAsync(notes, CancellationToken.None);
+
+        Assert.Equal([root, notes.FullPath], listed);
+        Assert.Equal(["deeper", "a.md"], notes.Children.Select(child => child.Name));
+        Assert.True(Assert.Single(notes.Children[0].Children).IsPlaceholder);
+    }
+
+    [Fact]
+    public async Task ExpandAsync_drops_a_listing_that_finishes_after_the_root_changed()
+    {
+        // Break caught: a slow expand that completes after a root switch writes children into a node of a tree that is no longer shown.
+        var notes = Directory.CreateDirectory(Path.Combine(root, "notes"));
+        await File.WriteAllTextAsync(Path.Combine(notes.FullName, "a.md"), "a");
+        using var expandStarted = new ManualResetEventSlim();
+        using var releaseExpand = new ManualResetEventSlim();
+        var service = new FolderTreeService(directory =>
+        {
+            if (StringComparer.OrdinalIgnoreCase.Equals(directory.FullName, notes.FullName))
+            {
+                expandStarted.Set();
+                Assert.True(releaseExpand.Wait(TimeSpan.FromSeconds(10)));
+            }
+
+            return directory.EnumerateFileSystemInfos();
+        });
+        using var viewModel = CreateViewModel(service, out _);
+        viewModel.RootPath = root;
+        await viewModel.RefreshTreeAsync(CancellationToken.None);
+        var notesNode = Assert.Single(Assert.IsType<FolderTreeItemViewModel>(viewModel.Tree).Children);
+
+        var expand = Task.Run(() => viewModel.ExpandAsync(notesNode, CancellationToken.None));
+        Assert.True(expandStarted.Wait(TimeSpan.FromSeconds(10)));
+        viewModel.RootPath = notes.FullName;
+        releaseExpand.Set();
+        await expand.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.True(Assert.Single(notesNode.Children).IsPlaceholder);
+        Assert.False(notesNode.IsLoaded);
+    }
+
+    [Fact]
+    public async Task Placeholder_child_cannot_be_activated()
+    {
+        // Break caught: the expander placeholder is a tree item, so it could be opened as if it were a document.
+        Directory.CreateDirectory(Path.Combine(root, "notes"));
+        using var viewModel = CreateViewModel(out _);
+        viewModel.RootPath = root;
+        await viewModel.RefreshTreeAsync(CancellationToken.None);
+
+        var placeholder = Assert.Single(
+            Assert.Single(Assert.IsType<FolderTreeItemViewModel>(viewModel.Tree).Children).Children);
+
+        Assert.True(placeholder.IsPlaceholder);
+        Assert.False(viewModel.CanActivateFolderNode(placeholder));
     }
 
     [Fact]
@@ -134,7 +220,7 @@ public sealed class SidebarViewModelTests : IDisposable
         viewModel.SearchMode = SearchMode.Body;
         await viewModel.SearchAsync("needle", CancellationToken.None);
 
-        Assert.Contains(Assert.IsType<FolderNode>(viewModel.Tree).Children, node => node.Name == "guide.note");
+        Assert.Contains(Assert.IsType<FolderTreeItemViewModel>(viewModel.Tree).Children, node => node.Name == "guide.note");
         Assert.Collection(
             search.Queries,
             query => Assert.True(query.Extensions.SetEquals([".md", ".note"])),
@@ -181,7 +267,7 @@ public sealed class SidebarViewModelTests : IDisposable
         await staleRefresh.WaitAsync(TimeSpan.FromSeconds(10));
 
         Assert.False(viewModel.IsRefreshingTree);
-        Assert.Equal("current.md", Assert.Single(Assert.IsType<FolderNode>(viewModel.Tree).Children).Name);
+        Assert.Equal("current.md", Assert.Single(Assert.IsType<FolderTreeItemViewModel>(viewModel.Tree).Children).Name);
     }
 
     [Theory]

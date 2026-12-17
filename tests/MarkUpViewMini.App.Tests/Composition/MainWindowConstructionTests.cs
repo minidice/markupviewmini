@@ -251,8 +251,10 @@ public sealed class MainWindowConstructionTests
         // Break caught: resolving from only the root ItemsControl returns the owner-level directory instead of its nested file.
         RunOnSta(() =>
         {
-            var directory = new FolderNode("nested", @"C:\Docs\nested", true, [], null);
-            var file = new FolderNode("deep.md", @"C:\Docs\nested\deep.md", false, [], null);
+            var directory = FolderTreeItemViewModel.FromListing(
+                new FolderNode("nested", @"C:\Docs\nested", true, [], null, CanExpand: true));
+            var file = FolderTreeItemViewModel.FromListing(
+                new FolderNode("deep.md", @"C:\Docs\nested\deep.md", false, [], null));
             var source = new Run("deep.md");
             var child = new TreeViewItem
             {
@@ -269,7 +271,7 @@ public sealed class MainWindowConstructionTests
                 window.Show();
                 window.UpdateLayout();
 
-                Assert.Same(file, MainWindow.FindNearestItem<FolderNode>(source));
+                Assert.Same(file, MainWindow.FindNearestItem<FolderTreeItemViewModel>(source));
             }
             finally
             {
@@ -621,7 +623,7 @@ public sealed class MainWindowConstructionTests
                     WaitForTask(window.Sidebar.RefreshTreeAsync(CancellationToken.None));
                     window.UpdateLayout();
                     var tree = Assert.IsType<TreeView>(window.FindName("FolderTree"));
-                    var file = Assert.Single(Assert.IsType<FolderNode>(window.Sidebar.Tree).Children);
+                    var file = Assert.Single(Assert.IsType<FolderTreeItemViewModel>(window.Sidebar.Tree).Children);
                     var treeItem = Assert.IsType<TreeViewItem>(tree.ItemContainerGenerator.ContainerFromItem(file));
                     treeItem.IsSelected = true;
                     File.Delete(path);
@@ -644,6 +646,54 @@ public sealed class MainWindowConstructionTests
                     outline.RaiseEvent(outlineKey);
 
                     Assert.True(outlineKey.Handled);
+                }
+                finally
+                {
+                    window.Close();
+                }
+            });
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Expanding_a_folder_in_the_tree_reads_its_documents_on_sta()
+    {
+        // Break caught: without the TreeViewItem.Expanded hookup a lazily listed folder keeps only its placeholder child forever.
+        var root = Path.Combine(Path.GetTempPath(), nameof(MainWindowConstructionTests), Guid.NewGuid().ToString("N"));
+        var notes = Directory.CreateDirectory(Path.Combine(root, "notes"));
+        File.WriteAllText(Path.Combine(notes.FullName, "inside.md"), "# Inside");
+        try
+        {
+            RunOnSta(() =>
+            {
+                App.RegisterEncodingProviders();
+                var registry = new DocumentFormatRegistry([new MarkdownDocumentProvider()]);
+                var paths = PortableAppDataPaths.Create(AppContext.BaseDirectory);
+                var window = new MainWindow(registry, paths);
+                try
+                {
+                    window.Show();
+                    window.Sidebar.RootPath = root;
+                    WaitForTask(window.Sidebar.RefreshTreeAsync(CancellationToken.None));
+                    window.UpdateLayout();
+                    var tree = Assert.IsType<TreeView>(window.FindName("FolderTree"));
+                    var folder = Assert.Single(Assert.IsType<FolderTreeItemViewModel>(window.Sidebar.Tree).Children);
+                    Assert.True(Assert.Single(folder.Children).IsPlaceholder);
+                    var treeItem = Assert.IsType<TreeViewItem>(tree.ItemContainerGenerator.ContainerFromItem(folder));
+
+                    treeItem.IsExpanded = true;
+                    var deadline = DateTime.UtcNow.AddSeconds(10);
+                    while (!folder.IsLoaded && DateTime.UtcNow < deadline)
+                    {
+                        PumpDispatcher();
+                        Thread.Sleep(10);
+                    }
+
+                    Assert.Equal("inside.md", Assert.Single(folder.Children).Name);
                 }
                 finally
                 {
@@ -696,6 +746,15 @@ public sealed class MainWindowConstructionTests
         {
             RoutedEvent = Keyboard.PreviewKeyDownEvent,
         };
+
+    private static void PumpDispatcher()
+    {
+        var frame = new DispatcherFrame();
+        Dispatcher.CurrentDispatcher.BeginInvoke(
+            DispatcherPriority.Background,
+            new Action(() => frame.Continue = false));
+        Dispatcher.PushFrame(frame);
+    }
 
     private static void WaitForTask(Task task)
     {

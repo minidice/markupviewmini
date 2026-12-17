@@ -6,7 +6,7 @@
         xmlns:local="clr-namespace:MarkUpViewMini.App"
         xmlns:loc="clr-namespace:MarkUpViewMini.App.Localization"
         xmlns:web="clr-namespace:MarkUpViewMini.App.Web"
-        xmlns:folders="clr-namespace:MarkUpViewMini.Infrastructure.Folders;assembly=MarkUpViewMini.Infrastructure"
+        xmlns:vm="clr-namespace:MarkUpViewMini.App.ViewModels"
         xmlns:navigation="clr-namespace:MarkUpViewMini.Core.Navigation;assembly=MarkUpViewMini.Core"
         xmlns:search="clr-namespace:MarkUpViewMini.Core.Search;assembly=MarkUpViewMini.Core"
         mc:Ignorable="d"
@@ -22,7 +22,7 @@
         <local:InverseBooleanToVisibilityConverter x:Key="InverseBooleanToVisibility" />
         <local:OutlineIndentConverter x:Key="OutlineIndent" />
         <local:LocalizedFormatConverter x:Key="LocalizedFormat" />
-        <HierarchicalDataTemplate DataType="{x:Type folders:FolderNode}" ItemsSource="{Binding Children}">
+        <HierarchicalDataTemplate DataType="{x:Type vm:FolderTreeItemViewModel}" ItemsSource="{Binding Children}">
             <StackPanel Orientation="Horizontal">
                 <TextBlock VerticalAlignment="Center" Text="{Binding Name}" />
                 <TextBlock Margin="6,0,0,0"
@@ -292,6 +292,7 @@
                                       Grid.Row="1"
                                       ItemsSource="{Binding Sidebar.Tree.Children}"
                                       IsEnabled="{Binding Sidebar.CanActivateTree}"
+                                      TreeViewItem.Expanded="FolderTree_ItemExpanded"
                                       PreviewMouseLeftButtonUp="FolderTree_PreviewMouseLeftButtonUp"
                                       PreviewKeyDown="FolderTree_PreviewKeyDown" />
                         </Grid>

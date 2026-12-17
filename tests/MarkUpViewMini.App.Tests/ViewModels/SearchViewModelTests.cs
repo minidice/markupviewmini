@@ -611,7 +611,7 @@ public sealed class SearchViewModelTests
         viewModel.RootMode = RootFollowMode.FollowCurrentDocument;
 
         await viewModel.RefreshTreeAsync(CancellationToken.None);
-        var oldTreeFile = Assert.Single(Assert.IsType<FolderNode>(viewModel.Tree).Children);
+        var oldTreeFile = Assert.Single(Assert.IsType<FolderTreeItemViewModel>(viewModel.Tree).Children);
         var activeSearch = viewModel.SearchAsync("old", CancellationToken.None);
         await publishedFirst.Task.WaitAsync(TimeSpan.FromSeconds(1));
         Assert.True(viewModel.CanActivateSearchMatch(Assert.IsType<SearchMatch>(oldMatch)));
@@ -642,7 +642,7 @@ public sealed class SearchViewModelTests
         await viewModel.RefreshTreeAsync(CancellationToken.None);
         Assert.False(viewModel.IsRefreshingTree);
         Assert.True(viewModel.CanActivateTree);
-        Assert.Equal("new.md", Assert.Single(Assert.IsType<FolderNode>(viewModel.Tree).Children).Name);
+        Assert.Equal("new.md", Assert.Single(Assert.IsType<FolderTreeItemViewModel>(viewModel.Tree).Children).Name);
 
         Directory.Delete(Path.GetDirectoryName(oldRoot)!, recursive: true);
 

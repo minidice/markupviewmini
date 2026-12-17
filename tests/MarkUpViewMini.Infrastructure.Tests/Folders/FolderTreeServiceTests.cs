@@ -16,26 +16,65 @@ public sealed class FolderTreeServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task BuildAsync_includes_registered_documents_recursively()
+    public async Task ListAsync_lists_registered_documents_one_level_deep()
     {
-        // Break caught: filtering only the root or not filtering extensions would expose nested Markdown incorrectly or include notes.txt.
+        // Break caught: filtering extensions incorrectly includes notes.txt, and listing a child directory eagerly walks the whole subtree.
         await File.WriteAllTextAsync(Path.Combine(_root, "guide.md"), "guide");
         await File.WriteAllTextAsync(Path.Combine(_root, "notes.txt"), "notes");
         var chapter = Directory.CreateDirectory(Path.Combine(_root, "chapter"));
         await File.WriteAllTextAsync(Path.Combine(chapter.FullName, "two.markdown"), "two");
         var service = new FolderTreeService();
 
-        var tree = await service.BuildAsync(_root, MarkdownExtensions, CancellationToken.None);
+        var tree = await service.ListAsync(_root, MarkdownExtensions, CancellationToken.None);
 
         Assert.Contains(tree.Children, node => node.FullPath.EndsWith("guide.md", StringComparison.Ordinal));
-        Assert.Contains(
-            tree.Children.Single(node => node.Name == "chapter").Children,
-            node => node.FullPath.EndsWith("two.markdown", StringComparison.Ordinal));
         Assert.DoesNotContain(tree.Children, node => node.FullPath.EndsWith("notes.txt", StringComparison.Ordinal));
+        var chapterNode = tree.Children.Single(node => node.Name == "chapter");
+        Assert.True(chapterNode.IsDirectory);
+        Assert.True(chapterNode.CanExpand);
+        Assert.Empty(chapterNode.Children);
+
+        var chapterListing = await service.ListAsync(chapterNode.FullPath, MarkdownExtensions, CancellationToken.None);
+
+        Assert.Equal("two.markdown", Assert.Single(chapterListing.Children).Name);
     }
 
     [Fact]
-    public async Task BuildAsync_orders_directories_before_files_and_names_case_insensitively()
+    public async Task ListAsync_enumerates_only_the_requested_directory()
+    {
+        // Break caught: recursing into child directories makes opening a large root (for example a whole projects folder) scan every descendant.
+        var nested = Directory.CreateDirectory(Path.Combine(_root, "a", "b", "c"));
+        await File.WriteAllTextAsync(Path.Combine(nested.FullName, "deep.md"), "deep");
+        var enumeratedDirectories = new List<string>();
+        var service = new FolderTreeService(directory =>
+        {
+            enumeratedDirectories.Add(directory.FullName);
+            return directory.EnumerateFileSystemInfos();
+        });
+
+        var tree = await service.ListAsync(_root, MarkdownExtensions, CancellationToken.None);
+
+        Assert.Equal([_root], enumeratedDirectories);
+        var child = Assert.Single(tree.Children);
+        Assert.Equal("a", child.Name);
+        Assert.True(child.CanExpand);
+    }
+
+    [Fact]
+    public async Task ListAsync_returns_an_error_listing_for_a_missing_directory()
+    {
+        // Break caught: reading cached attributes of a never-enumerated root reports a missing folder as an empty, error-free listing.
+        var missing = Path.Combine(_root, "missing");
+        var service = new FolderTreeService();
+
+        var tree = await service.ListAsync(missing, MarkdownExtensions, CancellationToken.None);
+
+        Assert.Empty(tree.Children);
+        Assert.False(string.IsNullOrWhiteSpace(tree.Error));
+    }
+
+    [Fact]
+    public async Task ListAsync_orders_directories_before_files_and_names_case_insensitively()
     {
         // Break caught: alphabetical ordering without a directory-first group or case-sensitive comparison produces an unstable navigation tree.
         Directory.CreateDirectory(Path.Combine(_root, "zebra"));
@@ -44,15 +83,15 @@ public sealed class FolderTreeServiceTests : IDisposable
         await File.WriteAllTextAsync(Path.Combine(_root, "apple.md"), "apple");
         var service = new FolderTreeService();
 
-        var tree = await service.BuildAsync(_root, MarkdownExtensions, CancellationToken.None);
+        var tree = await service.ListAsync(_root, MarkdownExtensions, CancellationToken.None);
 
         Assert.Equal(["Apple", "zebra", "apple.md", "zebra.md"], tree.Children.Select(node => node.Name));
     }
 
     [Fact]
-    public async Task BuildAsync_returns_an_error_node_when_a_child_directory_cannot_be_enumerated()
+    public async Task ListAsync_returns_an_error_listing_when_the_directory_cannot_be_enumerated()
     {
-        // Break caught: allowing a child enumeration exception to abort the whole tree removes the inaccessible folder and its visible error state.
+        // Break caught: letting an enumeration exception escape aborts the expand instead of showing the folder's error state.
         var unavailable = Directory.CreateDirectory(Path.Combine(_root, "unavailable"));
         var service = new FolderTreeService(directory =>
         {
@@ -64,13 +103,17 @@ public sealed class FolderTreeServiceTests : IDisposable
             return directory.EnumerateFileSystemInfos();
         });
 
-        var tree = await service.BuildAsync(_root, MarkdownExtensions, CancellationToken.None);
+        var tree = await service.ListAsync(_root, MarkdownExtensions, CancellationToken.None);
+        var childNode = Assert.Single(tree.Children, node => node.Name == "unavailable");
+        Assert.Null(childNode.Error);
+        Assert.True(childNode.CanExpand);
 
-        var errorNode = Assert.Single(tree.Children, node => node.Name == "unavailable");
-        Assert.True(errorNode.IsDirectory);
-        Assert.Equal(unavailable.FullName, errorNode.FullPath);
-        Assert.Equal("Access denied for test.", errorNode.Error);
-        Assert.Empty(errorNode.Children);
+        var listing = await service.ListAsync(unavailable.FullName, MarkdownExtensions, CancellationToken.None);
+
+        Assert.True(listing.IsDirectory);
+        Assert.Equal(unavailable.FullName, listing.FullPath);
+        Assert.Equal("Access denied for test.", listing.Error);
+        Assert.Empty(listing.Children);
     }
 
     [Fact]
@@ -85,7 +128,7 @@ public sealed class FolderTreeServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task BuildAsync_retains_a_reparse_point_directory_without_enumerating_it()
+    public async Task ListAsync_marks_a_reparse_point_directory_as_not_expandable()
     {
         // Break caught: recursing into a reparse point can leave tree enumeration in a filesystem cycle instead of retaining it as a leaf node.
         var reparsePath = Path.Combine(_root, "linked");
@@ -102,17 +145,18 @@ public sealed class FolderTreeServiceTests : IDisposable
                 ? FileAttributes.Directory | FileAttributes.ReparsePoint
                 : entry.Attributes);
 
-        var tree = await service.BuildAsync(_root, MarkdownExtensions, CancellationToken.None);
+        var tree = await service.ListAsync(_root, MarkdownExtensions, CancellationToken.None);
 
         var node = Assert.Single(tree.Children);
         Assert.Equal("linked", node.Name);
         Assert.True(node.IsDirectory);
         Assert.Empty(node.Children);
+        Assert.False(node.CanExpand);
         Assert.Equal([_root], enumeratedDirectories);
     }
 
     [Fact]
-    public async Task BuildAsync_retains_a_reparse_point_root_without_enumerating_it()
+    public async Task ListAsync_retains_a_reparse_point_root_without_enumerating_it()
     {
         // Break caught: entering a selected root reparse point follows it even though reparse-point directories must remain untraversed.
         var enumerationRequests = 0;
@@ -124,7 +168,7 @@ public sealed class FolderTreeServiceTests : IDisposable
             },
             _ => FileAttributes.Directory | FileAttributes.ReparsePoint);
 
-        var tree = await service.BuildAsync(_root, MarkdownExtensions, CancellationToken.None);
+        var tree = await service.ListAsync(_root, MarkdownExtensions, CancellationToken.None);
 
         Assert.Equal(new DirectoryInfo(_root).Name, tree.Name);
         Assert.True(tree.IsDirectory);
@@ -134,7 +178,7 @@ public sealed class FolderTreeServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task BuildAsync_orders_case_variant_names_with_an_ordinal_tie_breaker()
+    public async Task ListAsync_orders_case_variant_names_with_an_ordinal_tie_breaker()
     {
         // Break caught: names equal under case-insensitive comparison retain filesystem enumeration order rather than a deterministic ordinal order.
         var lowerCase = new FileInfo(Path.Combine(_root, "a.md"));
@@ -143,13 +187,13 @@ public sealed class FolderTreeServiceTests : IDisposable
             _ => [lowerCase, upperCase],
             _ => FileAttributes.Normal);
 
-        var tree = await service.BuildAsync(_root, MarkdownExtensions, CancellationToken.None);
+        var tree = await service.ListAsync(_root, MarkdownExtensions, CancellationToken.None);
 
         Assert.Equal(["A.md", "a.md"], tree.Children.Select(node => node.Name));
     }
 
     [Fact]
-    public async Task BuildAsync_returns_an_error_node_when_entry_metadata_cannot_be_read()
+    public async Task ListAsync_returns_an_error_node_when_entry_metadata_cannot_be_read()
     {
         // Break caught: a metadata access failure that escapes the entry boundary aborts the whole tree instead of exposing the failed entry.
         var unreadablePath = Path.Combine(_root, "unreadable.md");
@@ -159,7 +203,7 @@ public sealed class FolderTreeServiceTests : IDisposable
                 ? throw new IOException("Metadata unavailable for test.")
                 : FileAttributes.Directory);
 
-        var tree = await service.BuildAsync(_root, MarkdownExtensions, CancellationToken.None);
+        var tree = await service.ListAsync(_root, MarkdownExtensions, CancellationToken.None);
 
         var node = Assert.Single(tree.Children);
         Assert.Equal("unreadable.md", node.Name);
@@ -168,7 +212,7 @@ public sealed class FolderTreeServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task BuildAsync_propagates_cancellation()
+    public async Task ListAsync_propagates_cancellation()
     {
         // Break caught: swallowing cancellation turns a requested stop into a completed tree build.
         using var cancellation = new CancellationTokenSource();
@@ -176,13 +220,13 @@ public sealed class FolderTreeServiceTests : IDisposable
         var service = new FolderTreeService();
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(
-            () => service.BuildAsync(_root, MarkdownExtensions, cancellation.Token));
+            () => service.ListAsync(_root, MarkdownExtensions, cancellation.Token));
     }
 
     [Fact]
-    public async Task BuildAsync_returns_before_blocked_physical_enumeration_runs_on_a_worker()
+    public async Task ListAsync_returns_before_blocked_physical_enumeration_runs_on_a_worker()
     {
-        // Break caught: recursively enumerating before BuildAsync returns blocks the WPF dispatcher that initiated a refresh.
+        // Break caught: recursively enumerating before ListAsync returns blocks the WPF dispatcher that initiated a refresh.
         var callerThread = 0;
         var enumerationThread = 0;
         var callReturnedBeforeRelease = false;
@@ -200,7 +244,7 @@ public sealed class FolderTreeServiceTests : IDisposable
         var caller = new Thread(() =>
         {
             callerThread = Environment.CurrentManagedThreadId;
-            build = service.BuildAsync(_root, MarkdownExtensions, CancellationToken.None);
+            build = service.ListAsync(_root, MarkdownExtensions, CancellationToken.None);
             callReturned.Set();
         });
 
@@ -223,14 +267,14 @@ public sealed class FolderTreeServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task BuildAsync_can_be_cancelled_while_physical_enumeration_is_in_progress()
+    public async Task ListAsync_can_be_cancelled_while_physical_enumeration_is_in_progress()
     {
         // Break caught: a refresh that owns the caller thread cannot receive cancellation until recursive enumeration has already completed.
         using var enumerationStarted = new ManualResetEventSlim();
         using var cancellation = new CancellationTokenSource();
         var service = new FolderTreeService(_ => Enumerate());
 
-        var build = service.BuildAsync(_root, MarkdownExtensions, cancellation.Token);
+        var build = service.ListAsync(_root, MarkdownExtensions, cancellation.Token);
         Assert.True(enumerationStarted.Wait(TimeSpan.FromSeconds(5)));
         cancellation.Cancel();
 
@@ -247,7 +291,7 @@ public sealed class FolderTreeServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task BuildAsync_stops_before_reading_an_entry_after_cancellation_is_observed()
+    public async Task ListAsync_stops_before_reading_an_entry_after_cancellation_is_observed()
     {
         // Break caught: materializing a directory before checking cancellation keeps reading the entry after cancellation is observed.
         var first = new FileInfo(Path.Combine(_root, "first.md"));
@@ -258,7 +302,7 @@ public sealed class FolderTreeServiceTests : IDisposable
         var service = new FolderTreeService(_ => Enumerate());
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(
-            () => service.BuildAsync(_root, MarkdownExtensions, cancellation.Token));
+            () => service.ListAsync(_root, MarkdownExtensions, cancellation.Token));
 
         Assert.Equal(2, yieldedEntries);
 

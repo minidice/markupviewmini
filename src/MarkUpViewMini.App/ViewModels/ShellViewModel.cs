@@ -257,16 +257,12 @@ public sealed class ShellViewModel : ObservableObject, IDisposable
             throw new InvalidOperationException("The session contains a duplicate tab ID.");
         }
 
+        // Restored tabs only load their text here; the document surface renders just the
+        // tab that ends up active once startup has opened any requested files.
         var target = new DocumentTarget(state.Path, null, null);
-        var hadActiveSurface = ActiveTab is { Error: null, Revision: > 0 };
         var tab = new DocumentTabViewModel(target, state.TabId);
         Tabs.Add(tab);
         var navigationGeneration = BeginNavigation(tab);
-        ActiveTab = tab;
-        if (hadActiveSurface)
-        {
-            deactivateDocument();
-        }
 
         if (await LoadAndActivateAsync(tab, selectedEncoding: null, cancellationToken) != NavigationLoadResult.Succeeded ||
             !IsCurrentNavigation(tab, navigationGeneration))

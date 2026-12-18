@@ -20,6 +20,9 @@ internal interface ISessionWindow
         IReadOnlyList<string> arguments,
         string? baseDirectory,
         CancellationToken cancellationToken);
+
+    /// <summary>Renders the saved active tab if nothing else became active during startup.</summary>
+    Task ActivateRestoredAsync(CancellationToken cancellationToken);
 }
 
 internal sealed class SessionStartupCoordinator(
@@ -130,12 +133,19 @@ internal sealed class SessionStartupCoordinator(
             windows.Add(window);
         }
 
+        // The requested files open (and render) before any restored tab, so a launch from
+        // Explorer shows that file first instead of re-rendering the previous session.
         if (commandLineArguments.Count > 0)
         {
             await windows[0].OpenCommandLineTargetsAsync(
                 commandLineArguments,
                 commandLineBaseDirectory,
                 cancellationToken).ConfigureAwait(true);
+        }
+
+        foreach (var window in windows)
+        {
+            await window.ActivateRestoredAsync(cancellationToken).ConfigureAwait(true);
         }
 
         if (skipped > 0)

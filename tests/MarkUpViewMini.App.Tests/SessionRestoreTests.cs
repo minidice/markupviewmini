@@ -36,7 +36,7 @@ public sealed class SessionRestoreTests
     [Fact]
     public async Task Startup_runs_settings_recovery_session_then_appends_command_line_targets()
     {
-        // Break caught: session tabs are restored before recovery decisions or command-line input replaces them.
+        // Break caught: session tabs are restored before recovery decisions, or the saved active tab renders before (and delays) the requested command-line file.
         var order = new List<string>();
         var restored = new RecordingWindow(order);
         var coordinator = new SessionStartupCoordinator(
@@ -63,7 +63,7 @@ public sealed class SessionRestoreTests
 
         Assert.Same(restored, Assert.Single(windows));
         Assert.Equal(
-            ["settings", "recovery", "session-load", "restore", "command:command.md"],
+            ["settings", "recovery", "session-load", "restore", "command:command.md", "activate-restored"],
             order);
 
         Task AddAsync(string item)
@@ -399,7 +399,8 @@ public sealed class SessionRestoreTests
             {
                 activationCount++;
                 events.Add($"activate:{Path.GetFileName(tab.Path)}:{tab.Revision}:{tab.UiHints.ScrollTop}");
-                return activationCount == 4
+                // Restored tabs are not rendered, so: 1 = owner activation, 2 = recovered switch.
+                return activationCount == 2
                     ? Task.FromException(new InvalidOperationException("switched then failed"))
                     : Task.CompletedTask;
             },
@@ -480,6 +481,7 @@ public sealed class SessionRestoreTests
         var owner = await shell.RestoreSessionTabAsync(
             SessionTab("owner.md", DocumentMode.Read, 0, 0, 7),
             CancellationToken.None);
+        await shell.ActivateAsync(owner!, CancellationToken.None);
         events.Clear();
 
         await Assert.ThrowsAsync<InvalidOperationException>(() => shell.RestoreRecoveredBuffersAsync(
@@ -508,7 +510,8 @@ public sealed class SessionRestoreTests
             (_, _) =>
             {
                 activationCount++;
-                return activationCount >= 4
+                // 1 = owner activation; the recovered switch (2) and the rehydrate (3) both fail.
+                return activationCount >= 2
                     ? Task.FromException(new InvalidOperationException("surface unavailable"))
                     : Task.CompletedTask;
             });
@@ -593,14 +596,86 @@ public sealed class SessionRestoreTests
         Assert.Equal(2, skipped);
         Assert.Equal([first.Path, second.Path], loaded);
         Assert.Equal([first.TabId, second.TabId], shell.Tabs.Select(tab => tab.Id));
+        Assert.Null(shell.ActiveTab);
+        Assert.Empty(activated);
+
+        await controller.ActivateRestoredAsync(CancellationToken.None);
+
         Assert.Equal(first.TabId, shell.ActiveTab?.Id);
+        Assert.Equal([first.TabId], activated);
         Assert.Equal(DocumentMode.Edit, shell.Tabs[0].Mode);
         Assert.Equal(new DocumentUiHints(12, 14, 77, 0.6), shell.Tabs[0].UiHints);
         var history = shell.Tabs[0].NavigationHistory.Capture();
         Assert.Equal(1, history.CurrentIndex);
         Assert.Equal(["history.md", "first.md"], history.Entries.Select(entry => Path.GetFileName(entry.Path)));
         Assert.Equal(state.Layout, Assert.Single(appliedLayouts));
-        Assert.True(activated.Count >= 3);
+    }
+
+    [Fact]
+    public async Task Command_line_file_renders_without_rendering_the_restored_active_tab_first()
+    {
+        // Break caught: restoring renders every saved tab (and the saved active one) before the file the user launched, delaying its first paint.
+        var activated = new List<string>();
+        var registry = new DocumentFormatRegistry([new MarkdownDocumentProvider()]);
+        var shell = new ShellViewModel(
+            registry,
+            (path, _, _) => Task.FromResult(Loaded(path)),
+            (tab, _) =>
+            {
+                activated.Add(Path.GetFileName(tab.Path));
+                return Task.CompletedTask;
+            });
+        var controller = new SessionWindowStateController(
+            shell,
+            _ => true,
+            SessionWindowLayoutV1.CreateDefault,
+            _ => { });
+        var first = SessionTab("first.md", DocumentMode.Read, 0, 0, 0);
+        var second = SessionTab("second.md", DocumentMode.Read, 0, 0, 0);
+        var state = new SessionWindowV1
+        {
+            WindowId = Guid.NewGuid(),
+            Tabs = [first, second],
+            ActiveTabId = first.TabId,
+        };
+
+        await controller.RestoreAsync(state, CancellationToken.None);
+        await shell.OpenCommandLineTargetsAsync(["command.md"], Path.GetFullPath("base"), CancellationToken.None);
+        await controller.ActivateRestoredAsync(CancellationToken.None);
+
+        Assert.Equal(["first.md", "second.md", "command.md"], shell.Tabs.Select(tab => Path.GetFileName(tab.Path)));
+        Assert.Equal("command.md", Path.GetFileName(shell.ActiveTab?.Path));
+        Assert.Equal(["command.md"], activated.Distinct());
+    }
+
+    [Fact]
+    public async Task Restore_without_a_saved_active_tab_activates_the_last_restored_tab()
+    {
+        // Break caught: deferring activation leaves a restored window with tabs but no rendered document when session.json has no active tab ID.
+        var registry = new DocumentFormatRegistry([new MarkdownDocumentProvider()]);
+        var shell = new ShellViewModel(
+            registry,
+            (path, _, _) => Task.FromResult(Loaded(path)),
+            (_, _) => Task.CompletedTask);
+        var controller = new SessionWindowStateController(
+            shell,
+            _ => true,
+            SessionWindowLayoutV1.CreateDefault,
+            _ => { });
+        var state = new SessionWindowV1
+        {
+            WindowId = Guid.NewGuid(),
+            Tabs =
+            [
+                SessionTab("first.md", DocumentMode.Read, 0, 0, 0),
+                SessionTab("second.md", DocumentMode.Read, 0, 0, 0),
+            ],
+        };
+
+        await controller.RestoreAsync(state, CancellationToken.None);
+        await controller.ActivateRestoredAsync(CancellationToken.None);
+
+        Assert.Equal("second.md", Path.GetFileName(shell.ActiveTab?.Path));
     }
 
     [Fact]
@@ -821,6 +896,12 @@ public sealed class SessionRestoreTests
 
             return Task.CompletedTask;
         }
+
+        public Task ActivateRestoredAsync(CancellationToken cancellationToken)
+        {
+            order.Add(CommitCount > 0 ? "activate-restored" : "activate-restored-before-commit");
+            return Task.CompletedTask;
+        }
     }
 
     private sealed class SelectiveRecoveryWindow : ISessionWindow
@@ -859,6 +940,8 @@ public sealed class SessionRestoreTests
             IReadOnlyList<string> arguments,
             string? baseDirectory,
             CancellationToken cancellationToken) => Task.CompletedTask;
+
+        public Task ActivateRestoredAsync(CancellationToken cancellationToken) => Task.CompletedTask;
     }
 
     private sealed class DelegateRecoveryResolver(

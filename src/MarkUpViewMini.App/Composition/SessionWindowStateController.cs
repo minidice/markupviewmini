@@ -11,6 +11,8 @@ internal sealed class SessionWindowStateController(
     Func<SessionWindowLayoutV1> captureLayout,
     Action<SessionWindowLayoutV1> applyLayout)
 {
+    private DocumentTabViewModel? pendingActiveTab;
+
     public SessionWindowV1 Capture(Guid windowId)
     {
         if (windowId == Guid.Empty)
@@ -83,12 +85,32 @@ internal sealed class SessionWindowStateController(
             shell.Sidebar.RootPath = state.RootPath;
         }
 
-        if (state.ActiveTabId is { } activeId && restored.TryGetValue(activeId, out var active))
-        {
-            await shell.ActivateAsync(active, cancellationToken).ConfigureAwait(true);
-        }
+        // Activation renders the document, so it waits for ActivateRestoredAsync: startup
+        // opens command-line files first and only falls back to the saved active tab.
+        pendingActiveTab = state.ActiveTabId is { } activeId && restored.TryGetValue(activeId, out var active)
+            ? active
+            : restored.Values.LastOrDefault();
 
         return skipped;
+    }
+
+    /// <summary>
+    /// Shows the tab that was active when the session was saved, unless another tab
+    /// (a command-line file or a recovered buffer) has already become active.
+    /// </summary>
+    public async Task ActivateRestoredAsync(CancellationToken cancellationToken)
+    {
+        var candidate = pendingActiveTab;
+        pendingActiveTab = null;
+        if (shell.ActiveTab is not null || shell.Tabs.Count == 0)
+        {
+            return;
+        }
+
+        var tab = candidate is not null && shell.Tabs.Contains(candidate)
+            ? candidate
+            : shell.Tabs[^1];
+        await shell.ActivateAsync(tab, cancellationToken).ConfigureAwait(true);
     }
 
     private static SessionTabV1 CaptureTab(DocumentTabViewModel tab)

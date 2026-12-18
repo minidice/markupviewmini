@@ -216,6 +216,15 @@ public partial class MainWindow : Window, ISessionWindow
         CancellationToken cancellationToken) =>
         OpenCommandLineTargetsAsync(arguments, baseDirectory, cancellationToken);
 
+    Task ISessionWindow.ActivateRestoredAsync(CancellationToken cancellationToken) =>
+        RunUiActionAsync(async lifetimeToken =>
+        {
+            using var operation = CancellationTokenSource.CreateLinkedTokenSource(
+                lifetimeToken,
+                cancellationToken);
+            await sessionState.ActivateRestoredAsync(operation.Token);
+        });
+
     Task ISessionWindow.RestoreRecoveredAsync(
         IReadOnlyList<DocumentBuffer> buffers,
         CancellationToken cancellationToken) =>
